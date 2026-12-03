@@ -26,7 +26,19 @@ TYPE_LABEL = {
     "Typical": "Typical",
 }
 TYPE_MARKER = {"Freak": "^", "Odd build": "D", "Red flag": "v", "Typical": "o"}
-POSITION_LABEL = {"WR": "Wide receivers", "DT": "Defensive tackles", "EDGE": "Edge rushers", "CB": "Cornerbacks"}
+POSITION_LABEL = {
+    "QB": "Quarterbacks",
+    "RB": "Running backs",
+    "WR": "Wide receivers",
+    "TE": "Tight ends",
+    "OT": "Offensive tackles",
+    "IOL": "Interior offensive linemen",
+    "DT": "Defensive tackles",
+    "EDGE": "Edge rushers",
+    "LB": "Linebackers",
+    "CB": "Cornerbacks",
+    "S": "Safeties",
+}
 DRILL_LABELS = dict(zip(DRILLS, ("40", "Bench", "Vertical", "Broad", "3-cone", "Shuttle"), strict=True))
 INK = "#22303C"
 
@@ -107,7 +119,10 @@ def chi2_qq(scored: pd.DataFrame, groups: tuple[str, ...] = ("WR", "DT", "CB")) 
     axes[0, 0].legend(
         handles=[
             Line2D([], [], color=INK, linestyle="--", label="Chi-square reference"),
-            Line2D([], [], color=TYPE_COLOR["Freak"], label="Observed 95th percentile"),
+            Line2D(
+                [], [], color=TYPE_COLOR["Freak"],
+                label=f"Observed {100 * (1 - UNICORN_SHARE):.0f}th percentile",
+            ),
         ],
         fontsize=8,
     )
@@ -136,7 +151,8 @@ def unicorn_scatter(
 ) -> Figure:
     """Show flagged prospects in weight and 40 time for the selected positions."""
     fig, axes = plt.subplots(
-        1, len(groups), figsize=(4.1 * len(groups), 4.2), squeeze=False, layout="constrained"
+        1, len(groups), figsize=(4.1 * len(groups), 4.4),
+        sharey=True, squeeze=False, layout="constrained",
     )
     for ax, group in zip(axes[0], groups, strict=True):
         rows = scored.loc[scored["grp"] == group]
@@ -153,9 +169,10 @@ def unicorn_scatter(
                 fontsize=8,
                 color=INK,
             )
-        ax.invert_yaxis()
         ax.set(title=POSITION_LABEL.get(group, group), xlabel="Weight (lb)")
-    axes[0, 0].set_ylabel("40-yard dash time (s)")
+    axes[0, 0].invert_yaxis()
+    axes[0, 0].set_ylabel("40-yard dash (seconds, faster at top)")
+    fig.suptitle("Combine prospects by weight and sprint time", fontweight="bold")
     fig.legend(
         handles=[
             Line2D(
@@ -176,17 +193,23 @@ def unicorn_scatter(
 
 def draft_selection(selection: pd.DataFrame) -> Figure:
     """Show draft rates and median pick numbers for the four prospect groups."""
-    fig, (rate, pick) = plt.subplots(1, 2, figsize=(9.2, 3.4), layout="constrained")
+    fig, (rate, pick) = plt.subplots(1, 2, figsize=(10.1, 3.4), layout="constrained")
     rows = selection.index
     colors = [TYPE_COLOR[group] for group in rows]
-    labels = [TYPE_LABEL[group] for group in rows]
+    labels = [
+        f"{TYPE_LABEL[group]} (n={count:,})"
+        for group, count in selection["prospects"].items()
+    ]
     y = np.arange(len(rows))
 
     rates = selection["draft_rate"].to_numpy() * 100
     rate.barh(y, rates, color=colors, height=0.55)
     for row, value in enumerate(rates):
-        rate.text(value + 2, row, f"{value:.0f}%", va="center", color=INK)
-    rate.set(yticks=y, yticklabels=labels, xlim=(0, 108), xlabel="Prospects drafted (%)", title="Draft rate")
+        rate.text(value + 2, row, f"{value:.1f}%", va="center", color=INK)
+    rate.set(
+        yticks=y, yticklabels=labels, xlim=(0, 115),
+        xlabel="Share of prospects drafted (%)", title="How often were they drafted?",
+    )
     rate.grid(axis="y", visible=False)
     rate.invert_yaxis()
 
@@ -195,9 +218,9 @@ def draft_selection(selection: pd.DataFrame) -> Figure:
     for row, value in enumerate(medians):
         pick.annotate(f"{value:g}", (value, row), xytext=(7, 0), textcoords="offset points", va="center")
     pick.set(
-        yticks=y, yticklabels=[], xlim=(0, max(medians) + 32),
-        xlabel="Overall pick (earlier picks to the left)",
-        title="Median pick among drafted prospects",
+        yticks=y, yticklabels=[], xlim=(1, max(medians) + 32),
+        xlabel="Median overall pick (earlier to the left)",
+        title="How early did drafted prospects go?",
     )
     pick.tick_params(axis="y", length=0)
     pick.set_ylim(rate.get_ylim())
@@ -205,19 +228,35 @@ def draft_selection(selection: pd.DataFrame) -> Figure:
 
 
 def value_benchmark(curve: pd.DataFrame, by_round: pd.DataFrame) -> Figure:
-    """Show the fitted draft curve and its held-out calibration by round."""
+    """Show held-out draft predictions by pick and compare them with observed WAV by round."""
     fig, (value, check) = plt.subplots(1, 2, figsize=(10.6, 3.6), layout="constrained")
     value.plot(curve["draft_ovr"], curve["expected_wav"], color="#2A6F97", linewidth=2.2)
-    value.set(title="Expected career value by pick", xlabel="Overall pick", ylabel="Expected WAV")
-    value.set_xlim(left=1)
+    last_pick = int(curve["draft_ovr"].max())
+    value.set(
+        title="Expected career value by pick", xlabel="Overall draft pick", ylabel="Expected WAV",
+        xlim=(1, last_pick), xticks=[1, *range(50, last_pick + 1, 50)],
+    )
 
     rounds = by_round.index.astype(int)
-    check.plot(rounds, by_round["actual"], marker="o", color=INK, label="Actual")
-    check.plot(rounds, by_round["expected"], marker="s", color="#2A6F97",
-               linestyle="--", label="Held-out prediction")
-    check.set(title="Calibration by draft round", xlabel="Draft round", ylabel="Mean WAV", xticks=rounds)
+    check.plot(rounds, by_round["actual"], color=INK, marker="o", markersize=4, label="Actual")
+    check.plot(
+        rounds, by_round["expected"], color="#2A6F97", linestyle="--",
+        marker="s", markersize=7, markerfacecolor="none", label="Expected from other classes",
+    )
+    check.set(title="Actual and expected WAV by round", xlabel="Draft round", ylabel="Mean WAV", xticks=rounds)
     check.legend()
     return fig
+
+
+def _label_gap_directions(ax: Axes, outlier_label: str) -> None:
+    for x, label in [
+        (0.25, "← Typical players ahead"),
+        (0.75, f"{outlier_label} ahead →"),
+    ]:
+        ax.text(
+            x, 1.02, label, transform=ax.transAxes,
+            ha="center", va="bottom", color=INK, fontsize=9,
+        )
 
 
 def career_value_gaps(summary: pd.DataFrame) -> Figure:
@@ -235,7 +274,40 @@ def career_value_gaps(summary: pd.DataFrame) -> Figure:
         yticks=range(len(groups)),
         yticklabels=[TYPE_LABEL[group] for group in groups],
         ylim=(len(groups) - 0.5, -0.5),
-        xlabel="Gap in mean excess WAV with 95% intervals",
-        title="Career value compared with typical prospects",
+        xlabel="Gap in WAV relative to expectations\nLines show 95% intervals",
     )
+    ax.set_title("Career value compared with typical prospects", pad=24)
+    _label_gap_directions(ax, "Outliers")
+    return fig
+
+
+def career_value_by_position(summary: pd.DataFrame) -> Figure:
+    """Plot favorable outliers' career-value gaps relative to typical players at each position."""
+    rows = summary.reindex(POSITION_GROUPS)
+    y = np.arange(len(rows))
+    color = TYPE_COLOR["Freak"]
+
+    fig, ax = plt.subplots(figsize=(9.4, 4.9), layout="constrained")
+    ax.axvline(0, color="#677480", linewidth=1, linestyle="--")
+    ax.hlines(y, rows["lower"], rows["upper"], color=color, linewidth=2)
+    ax.scatter(rows["gap"], y, s=48, color=color, zorder=3)
+    ax.set(
+        yticks=y,
+        yticklabels=[POSITION_LABEL[position] for position in rows.index],
+        ylim=(len(rows) - 0.5, -0.5),
+        xlabel="Gap in WAV relative to expectations\nLines show 95% intervals",
+    )
+    ax.set_title("Favorable outliers vs. typical prospects by position", pad=24)
+    _label_gap_directions(ax, "Favorable outliers")
+
+    ax.text(
+        1.10, 1.02, "Outliers with WAV", transform=ax.transAxes,
+        ha="center", va="bottom", color=INK, fontsize=9,
+    )
+    counts = rows["recorded"].fillna(0).astype(int)
+    for row, count in zip(y, counts, strict=True):
+        ax.text(
+            1.10, row, str(count), transform=ax.get_yaxis_transform(),
+            ha="center", va="center", color=INK,
+        )
     return fig
