@@ -26,7 +26,19 @@ TYPE_LABEL = {
     "Typical": "Typical",
 }
 TYPE_MARKER = {"Freak": "^", "Odd build": "D", "Red flag": "v", "Typical": "o"}
-POSITION_LABEL = {"WR": "Wide receivers", "DT": "Defensive tackles", "EDGE": "Edge rushers", "CB": "Cornerbacks"}
+POSITION_LABEL = {
+    "QB": "Quarterbacks",
+    "RB": "Running backs",
+    "WR": "Wide receivers",
+    "TE": "Tight ends",
+    "OT": "Offensive tackles",
+    "IOL": "Interior offensive linemen",
+    "DT": "Defensive tackles",
+    "EDGE": "Edge rushers",
+    "LB": "Linebackers",
+    "CB": "Cornerbacks",
+    "S": "Safeties",
+}
 DRILL_LABELS = dict(zip(DRILLS, ("40", "Bench", "Vertical", "Broad", "3-cone", "Shuttle"), strict=True))
 INK = "#22303C"
 
@@ -107,7 +119,10 @@ def chi2_qq(scored: pd.DataFrame, groups: tuple[str, ...] = ("WR", "DT", "CB")) 
     axes[0, 0].legend(
         handles=[
             Line2D([], [], color=INK, linestyle="--", label="Chi-square reference"),
-            Line2D([], [], color=TYPE_COLOR["Freak"], label="Observed 95th percentile"),
+            Line2D(
+                [], [], color=TYPE_COLOR["Freak"],
+                label=f"Observed {100 * (1 - UNICORN_SHARE):.0f}th percentile",
+            ),
         ],
         fontsize=8,
     )
@@ -205,7 +220,7 @@ def draft_selection(selection: pd.DataFrame) -> Figure:
 
 
 def value_benchmark(curve: pd.DataFrame, by_round: pd.DataFrame) -> Figure:
-    """Show the fitted draft curve and its held-out calibration by round."""
+    """Show held-out draft predictions by pick and compare them with observed WAV by round."""
     fig, (value, check) = plt.subplots(1, 2, figsize=(10.6, 3.6), layout="constrained")
     value.plot(curve["draft_ovr"], curve["expected_wav"], color="#2A6F97", linewidth=2.2)
     value.set(title="Expected career value by pick", xlabel="Overall pick", ylabel="Expected WAV")
@@ -235,7 +250,7 @@ def career_value_gaps(summary: pd.DataFrame) -> Figure:
         yticks=range(len(groups)),
         yticklabels=[TYPE_LABEL[group] for group in groups],
         ylim=(len(groups) - 0.5, -0.5),
-        xlabel="Gap in mean excess WAV with 95% intervals",
+        xlabel="Difference in mean actual − expected WAV (95% interval)",
         title="Career value compared with typical prospects",
     )
     return fig
