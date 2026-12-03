@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+
 import numpy as np
 import pandas as pd
 from sklearn.compose import ColumnTransformer
@@ -13,16 +15,17 @@ from .detect import TYPES
 from .prepare import FIRST_DRAFT_CLASS
 
 LAST_DRAFT_CLASS = 2022
-OLDER_LAST_CLASS = 2018
 REFERENCE_YEAR = 2011
 BOOTSTRAP_SEED = 424
+BOOTSTRAP_DRAWS = 40_000
+DRAFT_STAGES = ("Round 1", "Rounds 2–3", "Rounds 4–7")
 
 TYPICAL = "Typical"
 
 
-def draft_selection(prospects: pd.DataFrame, group: str = "utype") -> pd.DataFrame:
+def draft_selection(prospects: pd.DataFrame, group: str | list[str] = "utype") -> pd.DataFrame:
     """Count selections and summarize pick number among drafted prospects."""
-    return prospects.groupby(group).agg(
+    return prospects.groupby(group, observed=True).agg(
         prospects=("drafted", "size"),
         drafted=("drafted", "sum"),
         draft_rate=("drafted", "mean"),
@@ -34,6 +37,11 @@ def eligible_picks(scored: pd.DataFrame, last_year: int = LAST_DRAFT_CLASS) -> p
     """Return the drafted Combine prospects in the career-value analysis."""
     eligible = scored["drafted"] & scored["draft_year"].between(FIRST_DRAFT_CLASS, last_year)
     return scored.loc[eligible].copy()
+
+
+def draft_stage(rounds: pd.Series) -> pd.Series:
+    """Group round numbers into the three stages used in the career comparison."""
+    return pd.cut(rounds, [0, 1, 3, 7], labels=DRAFT_STAGES)
 
 
 def _benchmark_features(picks: pd.DataFrame) -> pd.DataFrame:
@@ -63,33 +71,48 @@ def _benchmark_model(flexible: bool) -> Pipeline:
     return make_pipeline(terms, Ridge(alpha=1.0))
 
 
+def _class_benchmarks(
+    data: pd.DataFrame,
+    actual: pd.Series,
+    classes: pd.Series,
+    flexible: bool = True,
+) -> Iterator[tuple[int, pd.Series, Pipeline]]:
+    """Fit one benchmark per held-out class."""
+    observed = actual.notna()
+    for year in sorted(classes.unique()):
+        held_out = classes.eq(year)
+        training = observed & ~held_out
+        model = _benchmark_model(flexible).fit(data.loc[training], actual.loc[training])
+        yield int(year), held_out, model
+
+
 def grade_picks(
     picks: pd.DataFrame, *, missing_as_zero: bool = False, flexible: bool = True
 ) -> pd.DataFrame:
     """Predict each class from other classes and keep any missing actual WAV explicit."""
     actual = picks["w_av"].fillna(0) if missing_as_zero else picks["w_av"]
-    observed = actual.notna()
     data = _benchmark_features(picks)
     expected = pd.Series(index=picks.index, dtype=float)
-    for year in sorted(picks["draft_year"].unique()):
-        held_out = picks["draft_year"].eq(year)
-        training = observed & ~held_out
-        model = _benchmark_model(flexible).fit(data.loc[training], actual.loc[training])
+    for _, held_out, model in _class_benchmarks(data, actual, picks["draft_year"], flexible):
         expected.loc[held_out] = model.predict(data.loc[held_out])
     return picks.assign(actual_wav=actual, expected_wav=expected, excess_wav=actual - expected)
 
 
 def expected_curve(picks: pd.DataFrame) -> pd.DataFrame:
-    """Fit with all observed outcomes and hold the reference mix of positions and years fixed."""
+    """Average held-out predictions with the same mix of positions and years at each pick."""
     recorded = picks.loc[picks["w_av"].notna()]
-    model = _benchmark_model(flexible=True)
-    model.fit(_benchmark_features(recorded), recorded["w_av"])
-
     mix = recorded.groupby(["grp", "draft_year"]).size().rename("weight").reset_index()
     mix["weight"] = mix["weight"] / mix["weight"].sum()
     pick_numbers = pd.DataFrame({"draft_ovr": np.arange(1, 1 + int(recorded["draft_ovr"].max()))})
-    grid = pick_numbers.merge(mix, how="cross")
-    grid["weighted_wav"] = grid["weight"] * model.predict(_benchmark_features(grid))
+    data = _benchmark_features(picks)
+    predictions = []
+    for year, _, model in _class_benchmarks(data, picks["w_av"], picks["draft_year"]):
+        grid = pick_numbers.merge(mix.loc[mix["draft_year"].eq(year)], how="cross")
+        if grid.empty:
+            continue
+        grid["weighted_wav"] = grid["weight"] * model.predict(_benchmark_features(grid))
+        predictions.append(grid[["draft_ovr", "weighted_wav"]])
+    grid = pd.concat(predictions, ignore_index=True)
     return grid.groupby("draft_ovr", as_index=False)["weighted_wav"].sum().rename(
         columns={"weighted_wav": "expected_wav"}
     )
@@ -112,61 +135,58 @@ def accuracy(graded: pd.DataFrame) -> dict[str, float]:
     return {"MAE": errors.abs().mean(), "RMSE": np.sqrt(errors.pow(2).mean())}
 
 
-def career_summary(graded: pd.DataFrame, draws: int = 4000) -> pd.DataFrame:
-    """Summarize WAV and estimate class-bootstrap intervals for gaps from typical prospects."""
-    observed = graded.loc[graded["excess_wav"].notna()]
-    eligible = graded.groupby("utype").size().rename("eligible")
+def career_summary(graded: pd.DataFrame, draws: int = BOOTSTRAP_DRAWS) -> pd.DataFrame:
+    """Compare career outcomes with typical prospects, resampling whole draft classes."""
+    observed = graded.dropna(subset=["excess_wav"]).assign(
+        beat_expected=lambda players: players["excess_wav"].gt(0)
+    )
+    eligible = graded.groupby("utype").size().reindex(TYPES, fill_value=0)
     summary = observed.groupby("utype").agg(
         recorded=("actual_wav", "size"),
         actual=("actual_wav", "mean"),
         expected=("expected_wav", "mean"),
         excess=("excess_wav", "mean"),
-    )
-    summary = eligible.to_frame().join(summary).reindex(TYPES)
-    by_class = observed.groupby(["draft_year", "utype"])["excess_wav"].agg(["sum", "size"])
-    sums = by_class["sum"].unstack(fill_value=0).reindex(columns=TYPES, fill_value=0).to_numpy()
-    counts = by_class["size"].unstack(fill_value=0).reindex(columns=TYPES, fill_value=0).to_numpy()
-    rng = np.random.default_rng(BOOTSTRAP_SEED)
-    samples = rng.integers(0, len(sums), size=(draws, len(sums)))
-    totals, n = sums[samples].sum(axis=1), counts[samples].sum(axis=1)
-    means = np.divide(totals, n, out=np.full(totals.shape, np.nan), where=n > 0)
-    gaps = means - means[:, [TYPES.index(TYPICAL)]]
+        beat_rate=("beat_expected", "mean"),
+    ).reindex(TYPES)
+    summary.insert(0, "eligible", eligible)
+    summary["recorded"] = summary["recorded"].fillna(0).astype(int)
     summary["gap"] = summary["excess"] - summary.loc[TYPICAL, "excess"]
-    summary["lower"], summary["upper"] = np.nanquantile(gaps, [0.025, 0.975], axis=0)
+    summary["beat_gap"] = summary["beat_rate"] - summary.loc[TYPICAL, "beat_rate"]
+    summary[["lower", "upper", "beat_lower", "beat_upper"]] = np.nan
+
+    if summary.loc[TYPICAL, "recorded"] == 0:
+        return summary
+    comparable = summary.index[summary["recorded"].gt(0)]
+
+    by_class = observed.groupby(["draft_year", "utype"]).agg(
+        count=("excess_wav", "size"),
+        excess=("excess_wav", "sum"),
+        beats=("beat_expected", "sum"),
+    ).unstack(fill_value=0)
+    counts = by_class["count"].loc[:, comparable].to_numpy()
+    rng = np.random.default_rng(BOOTSTRAP_SEED)
+    samples = rng.integers(0, len(counts), size=(draws, len(counts)))
+    n = counts[samples].sum(axis=1)
+    typical = comparable.get_loc(TYPICAL)
+    for metric, columns in [
+        ("excess", ["lower", "upper"]),
+        ("beats", ["beat_lower", "beat_upper"]),
+    ]:
+        totals = by_class[metric].loc[:, comparable].to_numpy()[samples].sum(axis=1)
+        means = np.divide(totals, n, out=np.full(totals.shape, np.nan), where=n > 0)
+        gaps = means - means[:, [typical]]
+        valid = np.isfinite(gaps).any(axis=0)
+        if valid.any():
+            summary.loc[comparable[valid], columns] = np.nanquantile(
+                gaps[:, valid], [0.025, 0.975], axis=0
+            ).T
     return summary
 
 
-def grade_rates(graded: pd.DataFrame, thresholds: tuple[int, ...] = (5, 10, 20)) -> pd.DataFrame:
-    """Describe above- and below-expectation rates for several WAV cutoffs."""
-    observed = graded.dropna(subset=["excess_wav"])
-    tables = {}
-    for threshold in thresholds:
-        indicators = observed.assign(
-            steal=observed["excess_wav"].ge(threshold),
-            bust=observed["excess_wav"].le(-threshold),
-        )
-        tables[threshold] = indicators.groupby("utype")[["steal", "bust"]].mean().reindex(TYPES)
-    return pd.concat(tables, names=["WAV cutoff", "utype"])
-
-
-def individual_influence(graded: pd.DataFrame) -> pd.DataFrame:
-    """Find the single removal that most changes the favorable-versus-typical mean gap."""
-    observed = graded.loc[
-        graded["utype"].isin(["Freak", TYPICAL]) & graded["excess_wav"].notna()
-    ].copy()
-    values = observed.groupby("utype")["excess_wav"]
-    averages, sizes = values.transform("mean"), values.transform("size")
-    delta = (averages - observed["excess_wav"]) / (sizes - 1)
-    observed["change_in_gap"] = delta.where(observed["utype"].eq("Freak"), -delta)
-    index = observed["change_in_gap"].abs().idxmax()
-    return observed.loc[[index], ["player_name", "draft_year", "utype", "change_in_gap"]]
-
-
-def favorable_gaps(samples: dict[str, pd.DataFrame]) -> pd.DataFrame:
-    """Compare the favorable-versus-typical gap across samples."""
-    columns = ["recorded", "gap", "lower", "upper"]
-    gaps = pd.DataFrame({
-        label: career_summary(graded).loc["Freak", columns]
-        for label, graded in samples.items()
-    }).T
-    return gaps.astype({"recorded": int})
+def career_by_group(graded: pd.DataFrame, group: str) -> pd.DataFrame:
+    """Compare outliers with typical prospects within each position or draft stage."""
+    tables = {
+        label: career_summary(picks)
+        for label, picks in graded.groupby(group, observed=True)
+    }
+    return pd.concat(tables, names=[group, "utype"])

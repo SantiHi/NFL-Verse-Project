@@ -3,7 +3,7 @@
 Inputs (data/raw/, the October 2026 snapshot of https://github.com/nflverse/nflverse-data):
     combine.csv      one row per combine participant, 2000-2026: size, six drills, draft slot
     draft_picks.csv  one row per draft pick since 1980: pick number, team, career value
-    players.csv      NFL roster records, used only for the position a player held in the NFL
+    players.csv      NFL roster records for the optional roster-based position assignment
 
 `build_sample()` runs every cleaning step and returns the sample together with a log of how
 many rows each step removed, so the notebook can show the preprocessing rather than describe it.
@@ -48,7 +48,7 @@ AMBIGUOUS_LABELS = ["OLB", "OL", "DL", "DB"]
 # Kickers, punters, long snappers and fullbacks get no group; "CB/WR" fits none.
 EXCLUDED_LABELS = ["K", "P", "LS", "FB", "CB/WR"]
 
-# Size cut-offs, used only when a label is generic and no NFL or drafted position is known.
+# Size cutoffs for broad Combine position labels.
 EDGE_MIN_WEIGHT = 245       # an "OLB" this heavy is an edge rusher, lighter is an off-ball linebacker
 TACKLE_MIN_HEIGHT = 77      # inches; an "OL" this tall is a tackle
 INTERIOR_DL_MIN_WEIGHT = 285
@@ -72,18 +72,22 @@ RELOCATED = {"STL": "LAR", "SDG": "LAC", "OAK": "LVR"}
 DATA_ERROR_COLUMNS = ["player_name", "season", "pos", "grp", "ht", "wt", "forty"]
 
 
-def load_raw(raw_dir: Path = RAW_DIR) -> dict[str, pd.DataFrame]:
-    """Read the three raw files exactly as downloaded."""
-    return {
+def load_raw(raw_dir: Path = RAW_DIR, *, include_players: bool = True) -> dict[str, pd.DataFrame]:
+    """Read the draft and Combine data, with NFL roster records if requested."""
+    raw = {
         "combine": pd.read_csv(raw_dir / "combine.csv"),
         "draft_picks": pd.read_csv(raw_dir / "draft_picks.csv"),
-        "players": pd.read_csv(raw_dir / "players.csv", low_memory=False),
     }
+    if include_players:
+        raw["players"] = pd.read_csv(raw_dir / "players.csv", low_memory=False)
+    return raw
 
 
-def verify_snapshot(raw_dir: Path = RAW_DIR) -> None:
+def verify_snapshot(raw_dir: Path = RAW_DIR, *, include_players: bool = True) -> None:
     """Check that the raw files are the October 2026 snapshot; raise if any differs."""
     for name, expected in SNAPSHOT_SHA256.items():
+        if name == "players.csv" and not include_players:
+            continue
         actual = hashlib.sha256((raw_dir / name).read_bytes()).hexdigest()
         if actual != expected:
             raise ValueError(f"{name} is not the October 2026 snapshot")
@@ -150,8 +154,8 @@ def drop_shared_pick_namesakes(prospects: pd.DataFrame) -> tuple[pd.DataFrame, i
 def assign_position_group(prospects: pd.DataFrame, use_pro_positions: bool = True) -> pd.Series:
     """Map each combine position label to one of the eleven position groups.
 
-    Most labels map directly. OL, DL, and DB use roster or draft position where it resolves the
-    label, then fall back to body size. OLB is split by weight. Excluded labels get no group.
+    Most labels map directly. OL, DL, DB, and OLB are split by body size. When requested,
+    roster or draft positions take precedence for OL, DL, and DB. Excluded labels get no group.
     """
     pos, height, weight = prospects["pos"], prospects["ht"], prospects["wt"]
     if use_pro_positions:
@@ -207,22 +211,20 @@ def build_sample(
     raw_dir: Path = RAW_DIR,
     *,
     require_forty: bool = True,
-    use_pro_positions: bool = True,
+    use_pro_positions: bool = False,
 ) -> Sample:
     """Run every cleaning step on the raw files (loaded from `raw_dir` if `raw` is not given).
 
-    Steps: convert height to inches; link the newest class to its draft picks by name; attach each
-    pick's team, drafted position and career value, and the NFL roster position; resolve namesakes
-    sharing one pick; assign position groups; require height, weight and a 40 time; remove sizes
-    impossible for the position. The rows that survive get a stable id `pid`, `drafted`,
-    `franchise` and `n_drills`.
+    Link the newest class to draft picks by name, attach draft outcomes, resolve namesakes, and
+    assign position groups. Keep prospects with measured height, weight, and 40-yard dash time
+    whose weights fall within the configured bounds. The retained rows get a stable prospect ID.
 
     Set require_forty=False to measure coverage before the 40-yard dash restriction.
-    Set use_pro_positions=False to assign positions from Combine information alone.
+    Set use_pro_positions=True to allow NFL roster or draft positions to resolve broad labels.
     """
     if raw is None:
-        raw = load_raw(raw_dir)
-    combine, draft, players = raw["combine"], raw["draft_picks"], raw["players"]
+        raw = load_raw(raw_dir, include_players=use_pro_positions)
+    combine, draft = raw["combine"], raw["draft_picks"]
     log = []
 
     df = combine.copy()
@@ -231,7 +233,8 @@ def build_sample(
 
     df, linked_by_name = link_class_by_name(df, draft)
     df = attach_draft_outcomes(df, draft)
-    df = attach_nfl_position(df, players)
+    if use_pro_positions:
+        df = attach_nfl_position(df, raw["players"])
 
     df, _ = drop_shared_pick_namesakes(df)
     log.append(("Resolve records linked to the same pick", len(df)))
@@ -261,7 +264,7 @@ def build_sample(
 
 
 if __name__ == "__main__":
-    verify_snapshot()
+    verify_snapshot(include_players=False)
     sample = build_sample()
     print(f"{UNLINKED_CLASS} prospects matched to a pick by name: {sample.linked_by_name}")
     print(sample.log.to_string(index=False))
