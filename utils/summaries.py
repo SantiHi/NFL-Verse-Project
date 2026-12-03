@@ -42,6 +42,22 @@ def unicorn_counts(scored: pd.DataFrame) -> pd.DataFrame:
     return counts
 
 
+def format_wav_gaps(summary: pd.DataFrame) -> pd.DataFrame:
+    """Format signed WAV gaps and their intervals for display."""
+    signed = summary[["gap", "lower", "upper"]].map(
+        lambda value: f"{value:+.2f}".replace("-", "−"), na_action="ignore"
+    ).astype("string")
+    table = summary.assign(
+        gap=signed["gap"].fillna("—"),
+        gap_interval=(signed["lower"] + " to " + signed["upper"]).fillna("—"),
+    )
+    if "utype" in table.index.names:
+        typical = table.index.get_level_values("utype") == "Typical"
+        table.loc[typical, "gap"] = "Reference"
+        table.loc[typical, "gap_interval"] = "—"
+    return table
+
+
 def chi2_qq(scored: pd.DataFrame, group: str) -> pd.DataFrame:
     """Sorted full-view D² for one position against the chi-squared quantiles a normal model predicts."""
     rows = scored[scored["grp"] == group]
